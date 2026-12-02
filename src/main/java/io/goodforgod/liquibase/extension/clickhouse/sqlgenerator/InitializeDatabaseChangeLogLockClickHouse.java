@@ -28,19 +28,20 @@ public class InitializeDatabaseChangeLogLockClickHouse extends InitializeDatabas
                              Database database,
                              SqlGeneratorChain sqlGeneratorChain) {
         ClusterConfig properties = ParamsLoader.getLiquibaseClickhouseProperties();
-
-        String clearDatabaseQuery = String.format(
-                "ALTER TABLE `%s`.`%s` "
-                        + SqlGeneratorUtil.generateSqlOnClusterClause(properties)
-                        + "DELETE WHERE 1 SETTINGS mutations_sync = %s",
-                database.getDefaultSchemaName(),
-                database.getDatabaseChangeLogLockTableName(),
-                properties.getMutationsSyncInit());
-
-        String initLockQuery = String.format(
-                "INSERT INTO `%s`.`%s` (ID, LOCKED) VALUES (1, 0)",
+        String table = String.format("`%s`.`%s`",
                 database.getDefaultSchemaName(), database.getDatabaseChangeLogLockTableName());
-
-        return SqlGeneratorUtil.generateSql(database, clearDatabaseQuery, initLockQuery);
+        // Insert only into an empty table: identical blocks of concurrent runs are deduplicated into a single row,
+        // whereas DELETE + INSERT of every run would leave one row per run
+        String initLockQuery = String.format(
+                "INSERT INTO %s (ID, LOCKED) SETTINGS insert_deduplicate = 1 "
+                        + "SELECT 1, 0 WHERE (SELECT count() FROM %s) = 0",
+                table, table);
+        if (properties != null && properties.isClusterConfigured()) {
+            return SqlGeneratorUtil.generateSql(database, initLockQuery);
+        }
+        // lock tables created by earlier versions have no deduplication window
+        String deduplicationQuery = String.format("ALTER TABLE %s MODIFY SETTING %s",
+                table, SqlGeneratorUtil.LOCK_TABLE_DEDUPLICATION);
+        return SqlGeneratorUtil.generateSql(database, deduplicationQuery, initLockQuery);
     }
 }

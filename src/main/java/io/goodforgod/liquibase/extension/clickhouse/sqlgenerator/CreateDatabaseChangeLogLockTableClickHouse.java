@@ -38,7 +38,8 @@ public class CreateDatabaseChangeLogLockTableClickHouse extends CreateDatabaseCh
                         + "LOCKGRANTED Nullable(DateTime64),"
                         + "LOCKEDBY Nullable(String)) "
                         + SqlGeneratorUtil.generateSqlEngineClause(
-                                properties, tableName.toLowerCase(Locale.ROOT)),
+                                properties, tableName.toLowerCase(Locale.ROOT))
+                        + SqlGeneratorUtil.generateLockTableSettingsClause(properties),
                 database.getDefaultSchemaName(),
                 tableName);
 

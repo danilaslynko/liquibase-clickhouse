@@ -1,12 +1,30 @@
 package io.goodforgod.liquibase.extension.clickhouse;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
 import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import liquibase.Liquibase;
 import liquibase.database.Database;
 import liquibase.database.DatabaseFactory;
 import liquibase.database.jvm.JdbcConnection;
 import liquibase.resource.ClassLoaderResourceAccessor;
+import liquibase.sql.Sql;
+import liquibase.sqlgenerator.SqlGeneratorFactory;
+import liquibase.statement.SqlStatement;
+import liquibase.statement.core.CreateDatabaseChangeLogLockTableStatement;
+import liquibase.statement.core.InitializeDatabaseChangeLogLockTableStatement;
 import liquibase.resource.ResourceAccessor;
+import org.junit.jupiter.api.RepeatedTest;
+import org.junit.jupiter.api.RepetitionInfo;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.clickhouse.ClickHouseContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -83,6 +101,100 @@ public class ClickHouseTests {
     @Test
     void canMarkChangeSetRan() {
         runLiquibase("changelog.xml", (liquibase, database) -> liquibase.markNextChangeSetRan(""));
+    }
+
+    /**
+     * Liquibase creates and initializes the lock table before it takes the lock, so concurrent first runs execute the
+     * initialization at the same time. The statements are run over separate connections: several Liquibase instances
+     * in one JVM share global state and do not reproduce separate processes.
+     */
+    @RepeatedTest(10)
+    void concurrentLockTableInitializationLeavesSingleRow(RepetitionInfo repetition) throws Exception {
+        String db = createDatabase("concurrent_init_" + repetition.getCurrentRepetition());
+        List<String> create = generate(db, new CreateDatabaseChangeLogLockTableStatement());
+        List<String> initialize = generate(db, new InitializeDatabaseChangeLogLockTableStatement());
+        int runs = 6;
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService executor = Executors.newFixedThreadPool(runs);
+        try {
+            List<Future<?>> results = new ArrayList<>();
+            for (int i = 0; i < runs; i++) {
+                results.add(executor.submit(() -> {
+                    try (Connection connection = clickHouseContainer.createConnection("");
+                         Statement statement = connection.createStatement()) {
+                        start.await();
+                        for (String sql : create) {
+                            statement.execute(sql);
+                        }
+                        for (String sql : initialize) {
+                            statement.execute(sql);
+                        }
+                    }
+                    return null;
+                }));
+            }
+            start.countDown();
+            for (Future<?> result : results) {
+                result.get();
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+        assertEquals(1, count(db + ".DATABASECHANGELOGLOCK"));
+    }
+
+    private List<String> generate(String db, SqlStatement statement) throws Exception {
+        String url = clickHouseContainer.getJdbcUrl().replaceFirst("/[^/?]*(\\?|$)", "/" + db + "$1");
+        try (Connection connection = DriverManager.getConnection(url, clickHouseContainer.getUsername(),
+                clickHouseContainer.getPassword())) {
+            Database database = DatabaseFactory.getInstance().findCorrectDatabaseImplementation(new JdbcConnection(connection));
+            List<String> sql = new ArrayList<>();
+            for (Sql generated : SqlGeneratorFactory.getInstance().generateSql(statement, database)) {
+                sql.add(generated.toSql());
+            }
+            return sql;
+        }
+    }
+
+    @Test
+    void initializesEmptyLockTableOfEarlierVersions() throws Exception {
+        String db = createDatabase("lock_table_of_earlier_versions");
+        execute("CREATE TABLE " + db + ".DATABASECHANGELOGLOCK (ID Int64, LOCKED UInt8, "
+                + "LOCKGRANTED Nullable(DateTime64), LOCKEDBY Nullable(String)) ENGINE MergeTree() ORDER BY ID");
+        runLiquibase(db, "changelog.xml", (liquibase, database) -> liquibase.update(""));
+        assertEquals(1, count(db + ".DATABASECHANGELOGLOCK"));
+    }
+
+    private String createDatabase(String name) throws Exception {
+        execute("DROP DATABASE IF EXISTS " + name + " SYNC");
+        execute("CREATE DATABASE " + name);
+        return name;
+    }
+
+    private void execute(String sql) throws Exception {
+        try (Connection connection = clickHouseContainer.createConnection(""); Statement statement = connection.createStatement()) {
+            statement.execute(sql);
+        }
+    }
+
+    private long count(String table) throws Exception {
+        try (Connection connection = clickHouseContainer.createConnection("");
+             Statement statement = connection.createStatement();
+             ResultSet resultSet = statement.executeQuery("SELECT count() FROM " + table)) {
+            resultSet.next();
+            return resultSet.getLong(1);
+        }
+    }
+
+    private void runLiquibase(String db, String changelog, ThrowingBiConsumer<Liquibase, Database> liquibaseAction) {
+        String url = clickHouseContainer.getJdbcUrl().replaceFirst("/[^/?]*(\\?|$)", "/" + db + "$1");
+        try (Connection connection = DriverManager.getConnection(url, clickHouseContainer.getUsername(),
+                clickHouseContainer.getPassword())) {
+            Database database = DatabaseFactory.getInstance().findCorrectDatabaseImplementation(new JdbcConnection(connection));
+            liquibaseAction.accept(new Liquibase(changelog, new ClassLoaderResourceAccessor(), database), database);
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
     }
 
     private void runLiquibase(String changelog, ThrowingBiConsumer<Liquibase, Database> liquibaseAction) {

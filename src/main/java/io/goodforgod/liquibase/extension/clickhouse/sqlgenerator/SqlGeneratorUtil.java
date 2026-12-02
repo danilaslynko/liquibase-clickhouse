@@ -30,6 +30,19 @@ class SqlGeneratorUtil {
             return " ";
     }
 
+    /**
+     * Concurrent runs initialize the lock table with identical inserts, deduplication keeps a single row. Replicated
+     * tables deduplicate inserts by default, non-replicated ones only with a deduplication window.
+     */
+    static final String LOCK_TABLE_DEDUPLICATION = "non_replicated_deduplication_window = 100";
+
+    public static String generateLockTableSettingsClause(ClusterConfig properties) {
+        if (properties != null && properties.isClusterConfigured())
+            return "";
+        else
+            return " SETTINGS " + LOCK_TABLE_DEDUPLICATION;
+    }
+
     public static String generateSqlEngineClause(ClusterConfig properties, String tableName) {
         if (properties != null && properties.isClusterConfigured())
             return String.format(
